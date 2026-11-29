@@ -52,6 +52,10 @@ try {
 const appId = typeof __app_id !== 'undefined' ? __app_id : 'stall-app-default';
 
 // --- HELPER FUNCTIONS ---
+const getLocalIsoDate = (dateObj = new Date()) => {
+  return dateObj.toLocaleDateString('sv-SE');
+};
+
 const get4Weeks = () => {
   const weeks = [];
   const now = new Date();
@@ -79,7 +83,7 @@ const get4Weeks = () => {
       const d = new Date(weekStart);
       d.setDate(d.getDate() + i);
       days.push({
-        iso: d.toISOString().split('T')[0],
+        iso: getLocalIsoDate(d),
         label: d.toLocaleDateString('de-DE', { weekday: 'short', day: '2-digit', month: '2-digit' })
       });
     }
@@ -357,7 +361,7 @@ export default function StallApp() {
   };
 
   const completeRequest = async (id) => {
-    const updates = { status: 'resolved', resolvedBy: currentUser.name };
+    const updates = { status: 'completed', completedBy: currentUser.name };
     setRequests(prev => prev.map(r => r.id === id ? { ...r, ...updates } : r));
     showToast('Vertretung als erledigt abgehakt!');
     await syncToFirebase('requests', id, updates);
@@ -551,10 +555,15 @@ export default function StallApp() {
   };
 
   // --- DERIVED STATE ---
-  const todayIso = new Date().toISOString().split('T')[0];
+  const todayIso = getLocalIsoDate();
   const openDamages = damages.filter(d => d.status === 'open');
   const openRequests = requests.filter(r => r.status === 'open');
-  const acceptedRequests = requests.filter(r => r.status === 'accepted' && (!r.endDate || r.endDate >= todayIso));
+  const acceptedRequests = requests
+    .filter(r => (r.status === 'accepted' || r.status === 'resolved') && Boolean(r.acceptedBy || r.resolvedBy) && (!r.endDate || r.endDate >= todayIso))
+    .map(r => ({ ...r, acceptedBy: r.acceptedBy || r.resolvedBy }));
+  const activeBookings = [...bookings]
+    .filter(b => !b.date || b.date >= todayIso)
+    .sort((a, b) => (a.date || '').localeCompare(b.date || ''));
   const sortedMessages = [...messages].sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
   const hasNotifications = openDamages.length > 0 || openRequests.length > 0 || acceptedRequests.length > 0;
   
@@ -1338,17 +1347,17 @@ export default function StallApp() {
 
                 <div className="space-y-3">
                   <h3 className="font-extrabold text-sm text-stone-600 pl-1">Aktuelle Belegungen</h3>
-                  {[...bookings].sort((a,b) => a.date.localeCompare(b.date)).map(b => (
+                  {activeBookings.map(b => (
                     <div key={b.id} className="bg-white p-4 rounded-xl border border-gray-300 shadow-sm text-sm flex flex-col gap-1">
                       <div className="font-black text-emerald-900 text-base">{b.type}</div>
                       <div className="text-black font-bold flex items-center gap-2">
-                        <span>📅 {new Date(b.date).toLocaleDateString('de-DE')}</span>
+                        <span>📅 {formatGermanDate(b.date)}</span>
                         <span>⏰ {b.startTime} - {b.endTime} Uhr</span>
                       </div>
                       <div className="text-stone-500 text-xs mt-1">Gebucht von: {b.userName}</div>
                     </div>
                   ))}
-                  {bookings.length === 0 && <p className="text-stone-500 text-sm">Derzeit keine Anlagen gebucht.</p>}
+                  {activeBookings.length === 0 && <p className="text-stone-500 text-sm">Derzeit keine aktuellen Anlagen gebucht.</p>}
                 </div>
               </div>
             )}
