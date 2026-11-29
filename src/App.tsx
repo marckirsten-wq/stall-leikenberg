@@ -93,6 +93,13 @@ const getNightBlanketId = (horse) => {
   return horse.keepBlanketAtNight ? horse.activeBlanketId : null;
 };
 
+const formatGermanDate = (iso) => {
+  if (!iso) return '';
+  const parts = iso.split('-');
+  if (parts.length !== 3) return iso;
+  return `${parts[2]}.${parts[1]}.${parts[0]}`;
+};
+
 const STORAGE_KEY = 'stall_leikenberg_user';
 
 export default function StallApp() {
@@ -343,9 +350,17 @@ export default function StallApp() {
   };
 
   const resolveRequest = async (id) => {
-    setRequests(prev => prev.map(r => r.id === id ? { ...r, status: 'resolved', resolvedBy: currentUser.name } : r));
-    showToast('Dienst übernommen!');
-    await syncToFirebase('requests', id, { status: 'resolved', resolvedBy: currentUser.name });
+    const updates = { status: 'accepted', acceptedBy: currentUser.name, acceptedAt: new Date().toISOString() };
+    setRequests(prev => prev.map(r => r.id === id ? { ...r, ...updates } : r));
+    showToast('Vertretung übernommen & auf Startseite vermerkt!');
+    await syncToFirebase('requests', id, updates);
+  };
+
+  const completeRequest = async (id) => {
+    const updates = { status: 'resolved', resolvedBy: currentUser.name };
+    setRequests(prev => prev.map(r => r.id === id ? { ...r, ...updates } : r));
+    showToast('Vertretung als erledigt abgehakt!');
+    await syncToFirebase('requests', id, updates);
   };
 
   const handleImageUpload = (e) => {
@@ -536,10 +551,12 @@ export default function StallApp() {
   };
 
   // --- DERIVED STATE ---
+  const todayIso = new Date().toISOString().split('T')[0];
   const openDamages = damages.filter(d => d.status === 'open');
   const openRequests = requests.filter(r => r.status === 'open');
+  const acceptedRequests = requests.filter(r => r.status === 'accepted' && (!r.endDate || r.endDate >= todayIso));
   const sortedMessages = [...messages].sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
-  const hasNotifications = openDamages.length > 0 || openRequests.length > 0;
+  const hasNotifications = openDamages.length > 0 || openRequests.length > 0 || acceptedRequests.length > 0;
   
   const sortedHorses = [...horses].sort((a, b) => a.name.localeCompare(b.name));
   const eligibleShiftHorses = sortedHorses.filter(h => canEditHorse(h));
@@ -728,10 +745,49 @@ export default function StallApp() {
                   ))}
                   {openRequests.map(r => (
                     <div key={r.id} className="bg-white border border-gray-300 p-3 rounded-xl text-sm flex justify-between items-start gap-2 shadow-sm">
-                      <div><strong className="text-amber-700">{r.task} gesucht</strong> <br/><span className="text-black font-bold">{r.startDate} bis {r.endDate}</span><br/><span className="text-[10px] text-stone-500">Von {r.userName} {r.note && `(${r.note})`}</span></div>
+                      <div>
+                        <strong className="text-amber-700">{r.task} gesucht</strong><br/>
+                        <span className="text-black font-bold">
+                          {r.startDate === r.endDate
+                            ? formatGermanDate(r.startDate)
+                            : `${formatGermanDate(r.startDate)} bis ${formatGermanDate(r.endDate)}`}
+                        </span><br/>
+                        <span className="text-[10px] text-stone-500">Von {r.userName} {r.note && `(${r.note})`}</span>
+                      </div>
                       <button onClick={() => resolveRequest(r.id)} className="bg-amber-600 hover:bg-amber-700 text-white px-3 py-1.5 rounded-lg text-xs font-bold shadow shrink-0">Übernehmen</button>
                     </div>
                   ))}
+                  {acceptedRequests.map(r => {
+                    const isToday = r.startDate <= todayIso && r.endDate >= todayIso;
+                    return (
+                      <div key={r.id} className={`p-3 rounded-xl text-sm flex justify-between items-start gap-2 shadow-sm border ${isToday ? 'bg-emerald-100 border-emerald-500' : 'bg-emerald-50 border-emerald-300'}`}>
+                        <div>
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <span className="text-[10px] uppercase font-black bg-emerald-700 text-white px-2 py-0.5 rounded-full">
+                              ✅ Vertretung übernommen
+                            </span>
+                            {isToday && (
+                              <span className="text-[10px] uppercase font-black bg-amber-600 text-white px-2 py-0.5 rounded-full">
+                                Heute!
+                              </span>
+                            )}
+                          </div>
+                          <div className="mt-1 text-emerald-950 font-extrabold">
+                            {r.task}: {r.acceptedBy} übernimmt für {r.userName}
+                          </div>
+                          <div className="text-xs font-bold text-black">
+                            📅 {r.startDate === r.endDate
+                              ? formatGermanDate(r.startDate)
+                              : `${formatGermanDate(r.startDate)} bis ${formatGermanDate(r.endDate)}`}
+                            {r.note && <span className="font-normal text-stone-600"> ({r.note})</span>}
+                          </div>
+                        </div>
+                        <button onClick={() => completeRequest(r.id)} className="bg-white hover:bg-emerald-50 text-emerald-800 border border-emerald-400 px-2.5 py-1.5 rounded-lg text-xs font-bold shadow-sm shrink-0">
+                          Erledigt
+                        </button>
+                      </div>
+                    );
+                  })}
                 </div>
               </div>
             )}
@@ -1170,6 +1226,10 @@ export default function StallApp() {
                   {weeksData[selectedWeek]?.days.map(day => {
                     const amShifts = shifts.filter(s => s.date === day.iso && s.type === 'am');
                     const pmShifts = shifts.filter(s => s.date === day.iso && s.type === 'pm');
+                    const daySubstitutions = acceptedRequests.filter(r =>
+                      (r.task === 'Morgendienst' || r.task === 'Abenddienst') &&
+                      r.startDate <= day.iso && r.endDate >= day.iso
+                    );
                     
                     const renderSlot = (type, label, max, currentShifts) => {
                       const slots = [];
@@ -1226,6 +1286,16 @@ export default function StallApp() {
                     return (
                       <div key={day.iso} className="bg-white rounded-2xl p-3 shadow-sm border border-gray-300">
                         <div className="font-black text-base text-black mb-2 border-b border-gray-200 pb-1">{day.label}</div>
+                        {daySubstitutions.length > 0 && (
+                          <div className="mb-2 space-y-1">
+                            {daySubstitutions.map(sub => (
+                              <div key={sub.id} className="bg-amber-50 border border-amber-300 text-amber-950 rounded-lg px-2.5 py-1.5 text-xs font-bold flex items-center gap-1.5">
+                                <span>🔄</span>
+                                <span>{sub.task}: <strong>{sub.acceptedBy}</strong> vertritt <strong>{sub.userName}</strong>{sub.note ? ` (${sub.note})` : ''}</span>
+                              </div>
+                            ))}
+                          </div>
+                        )}
                         <div className="flex gap-2">
                           {renderSlot('am', 'Morgens (1)', 1, amShifts)}
                           {renderSlot('pm', 'Abends (3)', 3, pmShifts)}
