@@ -104,6 +104,16 @@ const formatGermanDate = (iso) => {
   return `${parts[2]}.${parts[1]}.${parts[0]}`;
 };
 
+const getBookingHorses = (booking) => {
+  if (Array.isArray(booking.horses) && booking.horses.length > 0) {
+    return booking.horses;
+  }
+  if (booking.horseName) {
+    return [{ id: booking.horseId || booking.horseName, name: booking.horseName }];
+  }
+  return [];
+};
+
 const STORAGE_KEY = 'stall_leikenberg_user';
 
 export default function StallApp() {
@@ -140,7 +150,16 @@ export default function StallApp() {
   // --- Form States ---
   const [newMessage, setNewMessage] = useState('');
   const [newPassword, setNewPassword] = useState('');
-  const [newBooking, setNewBooking] = useState({ type: 'Reitplatz', date: '', startTime: '', endTime: '', note: '' });
+  const [newBooking, setNewBooking] = useState({
+    type: 'Reitplatz',
+    date: '',
+    startTime: '',
+    endTime: '',
+    startDate: '',
+    endDate: '',
+    selectedHorseIds: [],
+    note: ''
+  });
   const [newRequest, setNewRequest] = useState({ task: 'Misten', startDate: '', endDate: '', note: '' });
   const [newDamage, setNewDamage] = useState({ location: '', description: '' });
 
@@ -512,20 +531,101 @@ export default function StallApp() {
     await syncToFirebase('shifts', shiftId, null, true);
   };
 
+  // --- ANLAGENBELEGUNG & KRANKENPADDOCK ---
+  const toggleBookingHorse = (horseId) => {
+    setNewBooking(prev => {
+      const exists = prev.selectedHorseIds.includes(horseId);
+      return {
+        ...prev,
+        selectedHorseIds: exists
+          ? prev.selectedHorseIds.filter(id => id !== horseId)
+          : [...prev.selectedHorseIds, horseId]
+      };
+    });
+  };
+
   const submitBooking = async (e) => {
     e.preventDefault();
-    if (!newBooking.date || !newBooking.startTime || !newBooking.endTime) {
-      showToast('Bitte alle Zeiten ausfüllen!', true);
-      return;
+    const isPaddock = newBooking.type === 'Krankenpaddock';
+
+    if (isPaddock) {
+      if (newBooking.selectedHorseIds.length === 0) {
+        showToast('Bitte mindestens ein Pferd auswählen!', true);
+        return;
+      }
+      if (!newBooking.startDate || !newBooking.endDate) {
+        showToast('Bitte Von- und Bis-Datum ausfüllen!', true);
+        return;
+      }
+      if (newBooking.endDate < newBooking.startDate) {
+        showToast('Das Bis-Datum darf nicht vor dem Von-Datum liegen!', true);
+        return;
+      }
+
+      const chosenHorses = sortedHorses
+        .filter(h => newBooking.selectedHorseIds.includes(h.id))
+        .map(h => ({ id: h.id, name: h.name }));
+
+      const newId = Date.now().toString();
+      const bookingData = {
+        id: newId,
+        type: 'Krankenpaddock',
+        date: newBooking.startDate,
+        startDate: newBooking.startDate,
+        endDate: newBooking.endDate,
+        horses: chosenHorses,
+        horseNames: chosenHorses.map(h => h.name),
+        note: newBooking.note || '',
+        userId: currentUser.id,
+        userName: currentUser.name,
+        createdAt: new Date().toISOString()
+      };
+
+      setBookings(prev => [...prev, bookingData]);
+      setNewBooking(prev => ({
+        ...prev,
+        startDate: '',
+        endDate: '',
+        selectedHorseIds: [],
+        note: ''
+      }));
+      showToast('Krankenpaddock gebucht & auf Startseite vermerkt!');
+      await syncToFirebase('bookings', newId, bookingData);
+    } else {
+      if (!newBooking.date || !newBooking.startTime || !newBooking.endTime) {
+        showToast('Bitte alle Zeiten ausfüllen!', true);
+        return;
+      }
+      const newId = Date.now().toString();
+      const bookingData = {
+        id: newId,
+        type: newBooking.type,
+        date: newBooking.date,
+        startTime: newBooking.startTime,
+        endTime: newBooking.endTime,
+        note: newBooking.note || '',
+        userId: currentUser.id,
+        userName: currentUser.name,
+        createdAt: new Date().toISOString()
+      };
+
+      setBookings(prev => [...prev, bookingData]);
+      setNewBooking(prev => ({
+        ...prev,
+        date: '',
+        startTime: '',
+        endTime: '',
+        note: ''
+      }));
+      showToast('Reitplatz erfolgreich gebucht!');
+      await syncToFirebase('bookings', newId, bookingData);
     }
-    const newId = Date.now().toString();
-    const bookingData = { ...newBooking, id: newId, userId: currentUser.id, userName: currentUser.name, createdAt: new Date().toISOString() };
-    
-    setBookings(prev => [...prev, bookingData]);
-    setNewBooking({ type: 'Reitplatz', date: '', startTime: '', endTime: '', note: '' });
-    showToast('Anlage erfolgreich gebucht!');
-    
-    await syncToFirebase('bookings', newId, bookingData);
+  };
+
+  const deleteBooking = async (id) => {
+    setBookings(prev => prev.filter(b => b.id !== id));
+    showToast('Reservierung storniert!');
+    await syncToFirebase('bookings', id, null, true);
   };
 
   const submitRequest = async (e) => {
@@ -561,9 +661,16 @@ export default function StallApp() {
   const acceptedRequests = requests
     .filter(r => (r.status === 'accepted' || r.status === 'resolved') && Boolean(r.acceptedBy || r.resolvedBy) && (!r.endDate || r.endDate >= todayIso))
     .map(r => ({ ...r, acceptedBy: r.acceptedBy || r.resolvedBy }));
+
   const activeBookings = [...bookings]
-    .filter(b => !b.date || b.date >= todayIso)
-    .sort((a, b) => (a.date || '').localeCompare(b.date || ''));
+    .filter(b => {
+      const effectiveEnd = b.endDate || b.date;
+      return !effectiveEnd || effectiveEnd >= todayIso;
+    })
+    .sort((a, b) => (a.startDate || a.date || '').localeCompare(b.startDate || b.date || ''));
+
+  const activePaddockBookings = activeBookings.filter(b => b.type === 'Krankenpaddock');
+
   const sortedMessages = [...messages].sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
   const hasNotifications = openDamages.length > 0 || openRequests.length > 0 || acceptedRequests.length > 0;
   
@@ -794,6 +901,68 @@ export default function StallApp() {
                         <button onClick={() => completeRequest(r.id)} className="bg-white hover:bg-emerald-50 text-emerald-800 border border-emerald-400 px-2.5 py-1.5 rounded-lg text-xs font-bold shadow-sm shrink-0">
                           Erledigt
                         </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {/* KRANKENPADDOCK BELEGUNG AUF STARTSEITE */}
+            {activePaddockBookings.length > 0 && (
+              <div className="bg-teal-900 text-white border border-teal-950 rounded-2xl p-4 shadow-md">
+                <h3 className="font-extrabold flex items-center gap-2 mb-2.5">
+                  <Heart className="w-5 h-5 text-teal-300" /> Krankenpaddock
+                </h3>
+                <div className="space-y-2.5">
+                  {activePaddockBookings.map(b => {
+                    const pStart = b.startDate || b.date;
+                    const pEnd = b.endDate || b.date;
+                    const isToday = pStart <= todayIso && pEnd >= todayIso;
+                    const pHorses = getBookingHorses(b);
+
+                    return (
+                      <div
+                        key={b.id}
+                        className={`p-3 rounded-xl border ${isToday ? 'bg-teal-950 border-amber-400' : 'bg-teal-950/60 border-teal-700'}`}
+                      >
+                        <div className="flex items-center justify-between gap-2 mb-2 flex-wrap">
+                          <span className="text-xs font-bold text-amber-300">
+                            📅 {pStart === pEnd
+                              ? formatGermanDate(pStart)
+                              : `${formatGermanDate(pStart)} bis ${formatGermanDate(pEnd)}`}
+                          </span>
+                          {isToday && (
+                            <span className="text-[10px] uppercase font-black bg-amber-500 text-black px-2 py-0.5 rounded-full">
+                              Heute!
+                            </span>
+                          )}
+                        </div>
+
+                        {pHorses.length > 0 && (
+                          <div className="flex flex-wrap gap-1.5 mb-1.5">
+                            {pHorses.map((ph, idx) => {
+                              const fullHorse = horses.find(h => h.id === ph.id) || horses.find(h => (h.name || '').trim().toLowerCase() === (ph.name || '').trim().toLowerCase());
+                              return (
+                                <span
+                                  key={ph.id || idx}
+                                  className="inline-flex items-center gap-1.5 bg-white text-teal-950 px-2.5 py-1 rounded-full text-xs font-extrabold shadow-sm"
+                                >
+                                  {fullHorse?.image ? (
+                                    <img src={fullHorse.image} alt={ph.name} className="w-4 h-4 rounded-full object-cover" />
+                                  ) : (
+                                    <span>🐴</span>
+                                  )}
+                                  {ph.name}
+                                </span>
+                              );
+                            })}
+                          </div>
+                        )}
+
+                        <div className="text-[11px] text-teal-200">
+                          Gebucht von {b.userName}{b.note ? ` • ${b.note}` : ''}
+                        </div>
                       </div>
                     );
                   })}
@@ -1328,35 +1497,155 @@ export default function StallApp() {
                       <option>Krankenpaddock</option>
                     </select>
                   </div>
-                  <div>
-                     <label className="text-xs font-bold text-stone-600 mb-1 block">Datum</label>
-                     <input type="date" required value={newBooking.date} onChange={e=>setNewBooking({...newBooking, date: e.target.value})} className="w-full bg-white text-black border border-gray-300 rounded-xl px-3 py-3 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-600" />
-                  </div>
-                  <div className="flex gap-3">
-                    <div className="flex-1">
-                      <label className="text-xs font-bold text-stone-600 mb-1 block">Von Uhrzeit</label>
-                      <input type="time" required value={newBooking.startTime} onChange={e=>setNewBooking({...newBooking, startTime: e.target.value})} className="w-full bg-white text-black border border-gray-300 rounded-xl px-3 py-3 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-600" />
-                    </div>
-                    <div className="flex-1">
-                      <label className="text-xs font-bold text-stone-600 mb-1 block">Bis Uhrzeit</label>
-                      <input type="time" required value={newBooking.endTime} onChange={e=>setNewBooking({...newBooking, endTime: e.target.value})} className="w-full bg-white text-black border border-gray-300 rounded-xl px-3 py-3 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-600" />
-                    </div>
-                  </div>
-                  <button type="submit" className="w-full bg-emerald-800 text-white font-bold py-3.5 rounded-xl shadow-md mt-2 hover:bg-emerald-900 transition-colors">Jetzt Buchen</button>
+
+                  {newBooking.type === 'Krankenpaddock' ? (
+                    <>
+                      <div>
+                        <div className="flex justify-between items-center mb-1.5">
+                          <label className="text-xs font-bold text-stone-600">
+                            Pferde auswählen ({newBooking.selectedHorseIds.length} gewählt)
+                          </label>
+                          {newBooking.selectedHorseIds.length > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => setNewBooking({...newBooking, selectedHorseIds: []})}
+                              className="text-[11px] font-bold text-rose-600 underline"
+                            >
+                              Auswahl leeren
+                            </button>
+                          )}
+                        </div>
+                        <p className="text-[11px] text-stone-500 mb-2">
+                          Du kannst auch mehrere Pferde gleichzeitig (z. B. als Kleingruppe) auswählen – unabhängig vom Team.
+                        </p>
+                        <div className="flex flex-wrap gap-2 bg-stone-50 p-3 rounded-xl border border-gray-300 max-h-48 overflow-y-auto">
+                          {sortedHorses.map(h => {
+                            const isSelected = newBooking.selectedHorseIds.includes(h.id);
+                            return (
+                              <button
+                                key={h.id}
+                                type="button"
+                                onClick={() => toggleBookingHorse(h.id)}
+                                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-bold border transition-all ${
+                                  isSelected
+                                    ? 'bg-teal-800 text-white border-teal-950 shadow-sm'
+                                    : 'bg-white text-black border-gray-300 hover:border-teal-600'
+                                }`}
+                              >
+                                {h.image ? (
+                                  <img src={h.image} alt={h.name} className="w-4 h-4 rounded-full object-cover" />
+                                ) : (
+                                  <span>🐴</span>
+                                )}
+                                <span>{h.name}</span>
+                                {isSelected && <CheckCircle className="w-3.5 h-3.5 text-teal-200" />}
+                              </button>
+                            );
+                          })}
+                          {sortedHorses.length === 0 && (
+                            <span className="text-xs text-stone-500 italic">Noch keine Pferde in der Kartei angelegt.</span>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="flex gap-3">
+                        <div className="flex-1">
+                          <label className="text-xs font-bold text-stone-600 mb-1 block">Von Datum</label>
+                          <input type="date" required value={newBooking.startDate} onChange={e=>setNewBooking({...newBooking, startDate: e.target.value})} className="w-full bg-white text-black border border-gray-300 rounded-xl px-3 py-3 text-sm focus:outline-none focus:ring-2 focus:ring-teal-600" />
+                        </div>
+                        <div className="flex-1">
+                          <label className="text-xs font-bold text-stone-600 mb-1 block">Bis Datum</label>
+                          <input type="date" required value={newBooking.endDate} min={newBooking.startDate || undefined} onChange={e=>setNewBooking({...newBooking, endDate: e.target.value})} className="w-full bg-white text-black border border-gray-300 rounded-xl px-3 py-3 text-sm focus:outline-none focus:ring-2 focus:ring-teal-600" />
+                        </div>
+                      </div>
+
+                      <div>
+                        <label className="text-xs font-bold text-stone-600 mb-1 block">Notiz (Optional)</label>
+                        <input type="text" value={newBooking.note} onChange={e=>setNewBooking({...newBooking, note: e.target.value})} placeholder="z.B. Kleingruppe, nur vormittags..." className="w-full bg-white text-black border border-gray-300 rounded-xl px-3 py-3 text-sm focus:outline-none focus:ring-2 focus:ring-teal-600" />
+                      </div>
+                    </>
+                  ) : (
+                    <>
+                      <div>
+                         <label className="text-xs font-bold text-stone-600 mb-1 block">Datum</label>
+                         <input type="date" required value={newBooking.date} onChange={e=>setNewBooking({...newBooking, date: e.target.value})} className="w-full bg-white text-black border border-gray-300 rounded-xl px-3 py-3 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-600" />
+                      </div>
+                      <div className="flex gap-3">
+                        <div className="flex-1">
+                          <label className="text-xs font-bold text-stone-600 mb-1 block">Von Uhrzeit</label>
+                          <input type="time" required value={newBooking.startTime} onChange={e=>setNewBooking({...newBooking, startTime: e.target.value})} className="w-full bg-white text-black border border-gray-300 rounded-xl px-3 py-3 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-600" />
+                        </div>
+                        <div className="flex-1">
+                          <label className="text-xs font-bold text-stone-600 mb-1 block">Bis Uhrzeit</label>
+                          <input type="time" required value={newBooking.endTime} onChange={e=>setNewBooking({...newBooking, endTime: e.target.value})} className="w-full bg-white text-black border border-gray-300 rounded-xl px-3 py-3 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-600" />
+                        </div>
+                      </div>
+                    </>
+                  )}
+
+                  <button type="submit" className={`w-full text-white font-bold py-3.5 rounded-xl shadow-md mt-2 transition-colors ${newBooking.type === 'Krankenpaddock' ? 'bg-teal-800 hover:bg-teal-900' : 'bg-emerald-800 hover:bg-emerald-900'}`}>
+                    Jetzt Buchen
+                  </button>
                 </form>
 
                 <div className="space-y-3">
                   <h3 className="font-extrabold text-sm text-stone-600 pl-1">Aktuelle Belegungen</h3>
-                  {activeBookings.map(b => (
-                    <div key={b.id} className="bg-white p-4 rounded-xl border border-gray-300 shadow-sm text-sm flex flex-col gap-1">
-                      <div className="font-black text-emerald-900 text-base">{b.type}</div>
-                      <div className="text-black font-bold flex items-center gap-2">
-                        <span>📅 {formatGermanDate(b.date)}</span>
-                        <span>⏰ {b.startTime} - {b.endTime} Uhr</span>
+                  {activeBookings.map(b => {
+                    const isPaddock = b.type === 'Krankenpaddock';
+                    const pStart = b.startDate || b.date;
+                    const pEnd = b.endDate || b.date;
+                    const pHorses = getBookingHorses(b);
+                    const canDelete = currentUser.role === 'admin' || b.userId === currentUser.id;
+
+                    return (
+                      <div key={b.id} className="bg-white p-4 rounded-xl border border-gray-300 shadow-sm text-sm flex justify-between items-start gap-2">
+                        <div className="flex flex-col gap-1.5">
+                          <div className={`font-black text-base ${isPaddock ? 'text-teal-900' : 'text-emerald-900'}`}>
+                            {b.type}
+                          </div>
+
+                          {isPaddock ? (
+                            <>
+                              <div className="text-black font-bold">
+                                📅 {pStart === pEnd
+                                  ? formatGermanDate(pStart)
+                                  : `${formatGermanDate(pStart)} bis ${formatGermanDate(pEnd)}`}
+                              </div>
+                              {pHorses.length > 0 && (
+                                <div className="flex flex-wrap gap-1.5 mt-0.5">
+                                  {pHorses.map((ph, idx) => (
+                                    <span key={ph.id || idx} className="bg-teal-50 text-teal-950 border border-teal-300 px-2.5 py-0.5 rounded-full text-xs font-extrabold">
+                                      🐴 {ph.name}
+                                    </span>
+                                  ))}
+                                </div>
+                              )}
+                            </>
+                          ) : (
+                            <div className="text-black font-bold flex items-center gap-2 flex-wrap">
+                              <span>📅 {formatGermanDate(b.date)}</span>
+                              <span>⏰ {b.startTime} - {b.endTime} Uhr</span>
+                            </div>
+                          )}
+
+                          <div className="text-stone-500 text-xs mt-0.5">
+                            Gebucht von: {b.userName}{b.note ? ` • ${b.note}` : ''}
+                          </div>
+                        </div>
+
+                        {canDelete && (
+                          <button
+                            type="button"
+                            onClick={() => deleteBooking(b.id)}
+                            className="text-rose-600 bg-rose-50 hover:bg-rose-100 border border-rose-200 p-1.5 rounded-lg shrink-0"
+                            title="Reservierung stornieren"
+                          >
+                            <X className="w-4 h-4" />
+                          </button>
+                        )}
                       </div>
-                      <div className="text-stone-500 text-xs mt-1">Gebucht von: {b.userName}</div>
-                    </div>
-                  ))}
+                    );
+                  })}
                   {activeBookings.length === 0 && <p className="text-stone-500 text-sm">Derzeit keine aktuellen Anlagen gebucht.</p>}
                 </div>
               </div>
